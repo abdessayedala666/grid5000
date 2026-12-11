@@ -1,0 +1,67 @@
+# ============================================================================
+# CA for the CA-NAP runs — the SAME upstream Cluster Autoscaler image and the
+# SAME timers as the CA runs (ca/cluster-autoscaler.yaml). Only
+# differences, all marked "NAP:":
+#   * several node groups now exist (base pool + pools created by
+#     nap_controller.py); auto-discovery picks new MachineDeployments up.
+#   * --new-pod-scale-up-delay: CA ignores pods younger than this, so the NAP
+#     controller gets first look at fresh pending pods and chooses the shape;
+#     CA still scales up for anything left pending after that (safety net) and
+#     does all scale-down (NAP pools have min=0).
+#   * --cores-total / --memory-total: cluster-wide resource limits, the
+#     equivalent of GKE NAP's mandatory resource limits.
+#   * expander stays "random" (paper's default for CA-NAP).
+# ============================================================================
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: autoscaler
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cluster-autoscaler
+  namespace: autoscaler
+  labels: {app: cluster-autoscaler}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: cluster-autoscaler}}
+  template:
+    metadata:
+      labels: {app: cluster-autoscaler}
+    spec:
+      containers:
+        - name: cluster-autoscaler
+          image: registry.k8s.io/autoscaling/cluster-autoscaler:v1.26.4
+          command:
+            - /cluster-autoscaler
+            - --cloud-provider=clusterapi
+            - --kubeconfig=/kubeconfigs/workload       # WORKLOAD: Pending pods / node usage
+            - --cloud-config=/kubeconfigs/management   # MANAGEMENT: scale MachineDeployments
+            - --node-group-auto-discovery=clusterapi:namespace=default
+            # --- paper's GKE default timers ---
+            - --scan-interval=10s
+            - --scale-down-unneeded-time=10m
+            - --scale-down-delay-after-add=10m
+            - --scale-down-delay-after-delete=10s
+            - --scale-down-utilization-threshold=0.5
+            # --- NAP: multiple pools, paper default expander ---
+            - --expander=__CA_EXPANDER__
+            - --new-pod-scale-up-delay=__NAP_HANDOFF__
+            - --cores-total=0:__NAP_MAX_CPU__
+            - --memory-total=0:__NAP_MAX_MEM_GB__
+            - --balance-similar-node-groups=false
+            - --max-node-provision-time=15m
+            - --v=4
+          volumeMounts:
+            - {name: kubeconfigs, mountPath: /kubeconfigs, readOnly: true}
+      volumes:
+        - name: kubeconfigs
+          projected:
+            sources:
+              - secret:
+                  name: ca-workload-kubeconfig
+                  items: [{key: value, path: workload}]
+              - secret:
+                  name: ca-management-kubeconfig
+                  items: [{key: value, path: management}]

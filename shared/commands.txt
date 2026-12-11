@@ -1,0 +1,119 @@
+================================================================================
+GRID'5000 COMMAND REFERENCE  —  as used in this project (Nantes / ecotype)
+================================================================================
+Site: Nantes.  Cluster: ecotype (48 nodes, Intel Xeon, 40 vCPU / ~125 GiB each).
+User: aabdessa.  SSH key: ~/.ssh/grid5000 (ed25519).
+
+--------------------------------------------------------------------------------
+0) SSH ACCESS  (how to reach the frontend and the nodes)
+--------------------------------------------------------------------------------
+# ~/.ssh/config aliases used here:
+#   Host g5k          HostName access.grid5000.fr   User aabdessa
+#   Host nantes.g5k   HostName nantes   User aabdessa   ProxyJump g5k
+#   (same pattern for rennes.g5k, lille.g5k, ...)
+
+# Connect to the Nantes frontend (non-interactive, with the key):
+ssh -o BatchMode=yes -i ~/.ssh/grid5000 nantes.g5k
+
+# From the frontend, reach a reserved/deployed node as root (after kadeploy -k):
+ssh -o StrictHostKeyChecking=no root@ecotype-17
+
+# One-liner from the laptop straight to a node (double hop):
+ssh -i ~/.ssh/grid5000 nantes.g5k "ssh root@ecotype-17 'hostname'"
+# or with ProxyJump:
+ssh -i ~/.ssh/grid5000 -o ProxyJump=nantes.g5k root@ecotype-17
+# scp a file to a node through the frontend:
+scp -i ~/.ssh/grid5000 -o ProxyJump=nantes.g5k file root@ecotype-17:/root/
+
+--------------------------------------------------------------------------------
+1) SEE WHAT YOU HAVE RESERVED  (OAR jobs)
+--------------------------------------------------------------------------------
+oarstat -u aabdessa             # list MY jobs (id, state: R=running, W=waiting)
+oarstat -j 343258               # one job, short
+oarstat -j 343417 -s            # just the STATE  -> "Running"
+oarstat -j 343417 -p            # assigned nodes (property/resource view)
+oarstat -fj 343417              # FULL details incl. assigned_hostnames = node1+node2+...
+# Extract the node names of a job:
+oarstat -fj 343417 | sed -n 's/.*assigned_hostnames = //p' | tr '+' '\n' | sort -u
+
+--------------------------------------------------------------------------------
+2) SEE WHICH NODES ARE AVAILABLE
+--------------------------------------------------------------------------------
+oarnodes -s                     # every resource + health state (Alive/Absent/Suspected)
+oarnodes -s | grep ecotype      # just ecotype
+# NOTE: "Alive" = healthy, NOT "free". To know if a node is FREE (unreserved) the
+# reliable test is to just try reserving one (section 3) and read its state:
+#   R (Running) right away  -> a node was free
+#   W (Waiting)             -> nothing free now; it is queued (then oardel it)
+# Web views of free/busy over time (Gantt):
+#   https://intranet.grid5000.fr/oar/Nantes/drawgantt-svg/
+#   Status API:  curl -s https://api.grid5000.fr/stable/sites/nantes/status
+
+--------------------------------------------------------------------------------
+3) RESERVE NODES  (oarsub)
+--------------------------------------------------------------------------------
+# Key flags:
+#   -t deploy          job type that ALLOWS kadeploy (you get root, your own OS image)
+#   -p "cluster='X'"   restrict to a cluster (here ecotype)
+#   -l nodes=N,walltime=HH:MM:SS     how many nodes and for how long
+#   -r "YYYY-MM-DD HH:MM:SS"         ADVANCE reservation (start in the future)
+#   -I                 interactive (NOT usable non-interactively; gives a shell)
+#   "command"          a BATCH job: runs the command, holds the nodes until it ends
+#   -q production|default|besteffort   queue (besteffort = can be killed anytime)
+
+# ---- what THIS project used ----
+# The main 6-node reservation (job 343258): 6 ecotype nodes for 96 h (4 days):
+oarsub -t deploy -p "cluster='ecotype'" -l nodes=6,walltime=96:00:00 'sleep 345600'
+#   (96h = 345600s; the sleep just keeps the job alive so the nodes stay held.)
+
+# Adding ONE more ecotype node for 20 h (job 343417 -> ecotype-34):
+oarsub -t deploy -p "cluster='ecotype'" -l nodes=1,walltime=20:00:00 'sleep 72000'
+#   -> prints OAR_JOB_ID=343417 ; check it started:  oarstat -j 343417 -s  -> Running
+
+# Pick a SPECIFIC node (if free):
+oarsub -t deploy -l {"network_address='ecotype-34.nantes.grid5000.fr'"}/nodes=1,walltime=20:00:00 'sleep 72000'
+
+# Extend a running job's walltime (if the queue allows):
+oarwalltime 343258 +12:00:00
+
+# Cancel / release a job (frees the nodes immediately):
+oardel 343417
+
+--------------------------------------------------------------------------------
+4) DEPLOY AN OS IMAGE ONTO RESERVED NODES  (kadeploy, needs a -t deploy job)
+--------------------------------------------------------------------------------
+# Standard G5K environments: ubuntu2204-min, debian11-min, debian12-nfs, ...
+# -e ENV   which image      -m NODE   target node(s)      -k   push my SSH key to root
+kadeploy3 -e ubuntu2204-min -m ecotype-34.nantes.grid5000.fr -k
+# Deploy to ALL nodes of a job via its node file:
+kadeploy3 -e ubuntu2204-min -f $OAR_NODEFILE -k
+# Takes ~8-12 min. After it, `ssh root@<node>` works from the frontend.
+# List available environments:
+kaenv3 -l
+
+--------------------------------------------------------------------------------
+5) ADD A FRESH NODE TO THE EXISTING KUBERNETES MANAGEMENT CLUSTER
+--------------------------------------------------------------------------------
+# a) deploy the OS (section 4), then base install on the node (containerd 1.7 + k8s 1.30):
+scp -i ~/.ssh/grid5000 -o ProxyJump=nantes.g5k shared/ansible/base_node.sh root@ecotype-34:/root/
+ssh ... root@ecotype-34 'bash /root/base_node.sh'
+# b) get a join command FROM the control plane (ecotype-17):
+ssh ... root@ecotype-17 'kubeadm token create --print-join-command'
+#   -> kubeadm join 172.16.193.17:6443 --token <t> --discovery-token-ca-cert-hash sha256:<h>
+# c) run that join on the new node (Swap is on by default on G5K -> ignore it):
+ssh ... root@ecotype-34 'kubeadm join 172.16.193.17:6443 --token <t> \
+      --discovery-token-ca-cert-hash sha256:<h> --ignore-preflight-errors=Swap'
+# d) flannel (CNI) and KubeVirt virt-handler are DaemonSets -> they auto-deploy to the
+#    new node. Verify from the control plane:
+ssh ... root@ecotype-17 'kubectl get nodes -o wide'          # new node -> Ready
+ssh ... root@ecotype-17 'kubectl -n kubevirt get pods -o wide | grep <newnode>'
+
+--------------------------------------------------------------------------------
+6) HOUSEKEEPING / USEFUL
+--------------------------------------------------------------------------------
+oarstat -u aabdessa            # my jobs
+oardel <jobid>                 # release nodes
+groupmod / storage: ~ on the frontend is shared NFS (persists across node wipes).
+# Quotas / walltime limits differ by queue; `default` is the normal interactive/batch
+# queue, `production` (some sites) longer, `besteffort` preemptible.
+================================================================================

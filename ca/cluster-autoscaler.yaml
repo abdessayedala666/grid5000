@@ -1,0 +1,68 @@
+# ============================================================================
+# THE SCALER — the real upstream Kubernetes Cluster Autoscaler (the component
+# the paper evaluates), with the Cluster API ("clusterapi") provider.
+#
+# Two-cluster wiring (this is the key part):
+#   --kubeconfig   = the WORKLOAD (nested) cluster → reads Pending pods & node usage
+#   --cloud-config = the MANAGEMENT (bare-metal) cluster → scales MachineDeployments
+# Both are mounted as admin kubeconfigs (so no extra RBAC is needed).
+#
+# ADD (scale-out): every --scan-interval (10s) it finds Pending pods and raises
+#   MachineDeployment.spec.replicas → CAPK boots a worker VM → it joins the
+#   workload cluster.  REMOVE (scale-in): a node under 50% for 10m is deleted.
+# These timers mirror the paper's GKE defaults. Single node group = "CA".
+#
+# Deployed in the MANAGEMENT cluster. run_scenario.sh creates the two secrets
+# (ca-workload-kubeconfig, ca-management-kubeconfig) before applying this.
+# Image tag matches the WORKLOAD cluster's k8s minor (v1.26).
+# ============================================================================
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: autoscaler
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cluster-autoscaler
+  namespace: autoscaler
+  labels: {app: cluster-autoscaler}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: cluster-autoscaler}}
+  template:
+    metadata:
+      labels: {app: cluster-autoscaler}
+    spec:
+      containers:
+        - name: cluster-autoscaler
+          image: registry.k8s.io/autoscaling/cluster-autoscaler:v1.26.4
+          command:
+            - /cluster-autoscaler
+            - --cloud-provider=clusterapi
+            - --kubeconfig=/kubeconfigs/workload       # WORKLOAD: Pending pods / node usage
+            - --cloud-config=/kubeconfigs/management   # MANAGEMENT: scale MachineDeployments
+            - --node-group-auto-discovery=clusterapi:namespace=default
+            # --- paper's GKE default timers ---
+            - --scan-interval=10s
+            - --scale-down-unneeded-time=10m
+            - --scale-down-delay-after-add=10m
+            - --scale-down-delay-after-delete=10s
+            - --scale-down-utilization-threshold=0.5
+            # --- single pool = CA (not CA-NAP); expander is moot ---
+            - --expander=random
+            - --balance-similar-node-groups=false
+            - --max-node-provision-time=15m
+            - --v=4
+          volumeMounts:
+            - {name: kubeconfigs, mountPath: /kubeconfigs, readOnly: true}
+      volumes:
+        - name: kubeconfigs
+          projected:
+            sources:
+              - secret:
+                  name: ca-workload-kubeconfig
+                  items: [{key: value, path: workload}]
+              - secret:
+                  name: ca-management-kubeconfig
+                  items: [{key: value, path: management}]

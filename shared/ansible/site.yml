@@ -1,0 +1,54 @@
+---
+# Multi-node bare-metal MANAGEMENT cluster deploy.
+# Orchestrates the proven bash scripts across the reserved nodes:
+#   base_node.sh (all) -> cp_init.sh (control plane) -> kubeadm join (workers) -> cp_addons.sh (control plane)
+# Run from the Nantes frontend:  ansible-playbook -i inventory.ini site.yml
+
+- name: Base install on ALL nodes (containerd 1.7 + k8s 1.30)
+  hosts: all
+  become: true
+  gather_facts: false
+  tasks:
+    - name: base_node.sh
+      ansible.builtin.script: base_node.sh
+      args:
+        creates: /root/.base_done
+
+- name: Initialize control plane
+  hosts: control_plane
+  become: true
+  gather_facts: false
+  tasks:
+    - name: cp_init.sh (kubeadm init)
+      ansible.builtin.script: cp_init.sh
+      args:
+        creates: /etc/kubernetes/admin.conf
+    - name: Generate kubeadm join command
+      ansible.builtin.command: kubeadm token create --print-join-command
+      register: join_cmd
+      changed_when: false
+    - name: Share join command with workers
+      ansible.builtin.set_fact:
+        join_command: "{{ join_cmd.stdout }}"
+
+- name: Join worker nodes
+  hosts: workers
+  become: true
+  gather_facts: false
+  tasks:
+    - name: kubeadm join
+      ansible.builtin.command: "{{ hostvars[groups['control_plane'][0]]['join_command'] }} --ignore-preflight-errors=Swap"
+      args:
+        creates: /etc/kubernetes/kubelet.conf
+
+- name: Control-plane add-ons (flannel + KubeVirt v1.4.0 + Cluster API)
+  hosts: control_plane
+  become: true
+  gather_facts: false
+  tasks:
+    - name: cp_addons.sh
+      ansible.builtin.script: cp_addons.sh
+      register: addons
+    - name: Show result
+      ansible.builtin.debug:
+        msg: "{{ addons.stdout_lines[-8:] }}"

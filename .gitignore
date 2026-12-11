@@ -1,0 +1,13 @@
+/*
+!/README.md
+!/.gitignore
+!/shared/
+!/ca/
+!/ca-nap/
+__pycache__/
+*.pyc
+*:Zone.Identifier
+.DS_Store
+shared/workloads/e2/teastore_configured.jmx
+results/
+results-nap/
